@@ -1,6 +1,6 @@
 ﻿# DF / Kentik Alert Log Parsing
 
-Python scripts for parsing Radware DefensePro and Kentik alert logs, grouping raw events into meaningful attack sessions, and exporting structured reports (CSV / Excel).
+Python scripts for parsing Radware DefensePro and Kentik alert logs, grouping raw events into meaningful attack sessions, and exporting structured reports (CSV / HTML / Excel).
 
 ---
 
@@ -12,14 +12,15 @@ DF_Kentik_alert_log_parsing/
 ├── Input/                           ← Place alert*.log / explog_merged files here
 ├── Reports/                         ← All output files are written here (auto-created)
 │
-├── parse_alerts.py                  ← ★ Unified parser — interactive menu (recommended)
-├── alert_parser.ini                 ← ★ Global config for parse_alerts.py
+├── radware_reports.py               ← ★ Unified report tool — interactive menu (recommended)
+├── alert_parser.ini                 ← ★ Global config for radware_reports.py
+│
+├── parse_import_processes.py        ← Import-process / BDoS profile parser → Excel
 │
 ├── parse_defensepro_attacks.py      ← DefensePro session parser (basic, no filter)
 ├── parse_defensepro_attacks_v2.py   ← DefensePro session parser (time-range filter)
 ├── parse_kentik_attacks.py          ← Kentik attack cycle parser (basic, no filter)
 ├── parse_kentik_attacks_v2.py       ← Kentik attack cycle parser (time-range filter)
-├── parse_import_processes.py        ← Import-process / BDoS profile parser → Excel
 │
 ├── kentik_report.ini                ← Legacy config (used by the v2 individual scripts)
 │
@@ -48,32 +49,33 @@ pip install openpyxl
 #    alert*.log       → for DefensePro and Kentik parsers
 #    explog_merged    → for the import-process parser
 
-# 2. Run the unified parser (interactive menu)
-python parse_alerts.py
+# 2. Run the unified report tool (interactive menu)
+python radware_reports.py
 
 # 3. Or run fully automated with the config file
-python parse_alerts.py --config alert_parser.ini
+python radware_reports.py --config alert_parser.ini
 
 # 4. Find reports in Reports/
 ```
 
 ---
 
-## `parse_alerts.py` — Unified Parser ★
+## `radware_reports.py` — Unified Report Tool ★
 
-Single entry point combining DefensePro and Kentik parsers. Launched without arguments it shows a main menu, then a time-range wizard.
+Single entry point combining DefensePro parsing, Kentik parsing, and weekly HTML trend reporting. Launched without arguments it shows a main menu, then a time-range wizard.
 
 ### Main menu
 
 ```
-╔══════════════════════════════════════════════════════╗
-║       Radware Alert Log Parser                       ║
-╚══════════════════════════════════════════════════════╝
+╔════════════════════════════════════════════════════════╗
+║       Radware Report Tool                              ║
+╚════════════════════════════════════════════════════════╝
 
   Select report type:
-    [1] DefensePro  — attack session report
-    [2] Kentik      — attack cycle report
-    [3] Both        — run both reports
+    [1] DefensePro   — parse logs → attack session CSV
+    [2] Kentik       — parse logs → attack cycle CSV
+    [3] Both         — run DefensePro + Kentik parsers
+    [4] Weekly HTML  — attack cycle trends (HTML report)
     [Q] Quit
 ```
 
@@ -89,46 +91,93 @@ Single entry point combining DefensePro and Kentik parsers. Launched without arg
 ### Usage
 
 ```bash
-# Full interactive menu (parser selection + time-range wizard)
-python parse_alerts.py
+# Full interactive menu (report selection + time-range wizard)
+python radware_reports.py
 
-# Skip main menu — run a specific parser
-python parse_alerts.py --parser dp
-python parse_alerts.py --parser kentik
-python parse_alerts.py --parser both
+# Skip main menu — run a specific report
+python radware_reports.py --report dp
+python radware_reports.py --report kentik
+python radware_reports.py --report both
+python radware_reports.py --report weekly
+
+# Weekly report with explicit date range
+python radware_reports.py --report weekly --start 2026-03-01 --end 2026-03-30
 
 # Automated via config file (no prompts)
-python parse_alerts.py --config alert_parser.ini
-python parse_alerts.py --parser both --config alert_parser.ini
+python radware_reports.py --config alert_parser.ini
+python radware_reports.py --report both --config alert_parser.ini
 
-# Interactive time-range wizard, but skip parser menu
-python parse_alerts.py --parser dp --interactive
-python parse_alerts.py --parser both --interactive
+# Interactive time-range wizard, but skip report menu
+python radware_reports.py --report dp --interactive
+python radware_reports.py --report both --interactive
 
 # Override paths on the command line
-python parse_alerts.py --parser kentik --log-dir ./logs --out-file ./out.csv
-python parse_alerts.py --parser dp --gap-minutes 5
+python radware_reports.py --report kentik --log-dir ./logs --out ./out.csv
+python radware_reports.py --report dp --gap-minutes 5
+python radware_reports.py --report weekly --csv-dir ./Reports --out ./weekly.html
 ```
 
 ### Flag reference
 
 | Flag | Default | Description |
 |---|---|---|
-| `--parser dp|kentik|both` | *(menu)* | Skip parser menu and run the specified parser(s) |
+| `--report dp\|kentik\|both\|weekly` | *(menu)* | Skip report menu and run the specified report |
 | `--interactive` / `-i` | — | Prompt for time-range filter interactively |
 | `--config FILE` / `-c` | `alert_parser.ini` | INI config file |
-| `--log-dir DIR` | `Input/` | Override log directory for selected parser(s) |
-| `--out-file FILE` | *(from config/default)* | Override output CSV — single-parser runs only |
+| `--start DATE` | — | Start date for weekly report (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`) |
+| `--end DATE` | — | End date for weekly report (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`) |
+| `--log-dir DIR` | `Input/` | Override log directory for parser reports |
+| `--csv-dir DIR` | `Reports/` | Override CSV source directory for weekly report |
+| `--out FILE` | *(from config/default)* | Override output file path |
 | `--gap-minutes N` | `10` | DefensePro session inactivity gap in minutes |
 
-> `--interactive` and `--config` are mutually exclusive.
+> `--interactive` and `--config` are mutually exclusive.  
+> `--start` / `--end` take priority over `--interactive` and config for the time range.  
 > CLI flags always override config-file values.
+
+---
+
+## Weekly HTML Report
+
+Report type `[4] weekly` reads all `kentik_attack_cycles_*.csv` files from the `Reports/` directory and generates a self-contained HTML dashboard.
+
+**Output:** `Reports/radware_weekly_report_YYYY-MM-DD_HH-MM-SS.html`
+
+### What it contains
+
+- **Overview cards** — total attack count, weeks covered, peak bandwidth/PPS (single attack), most targeted destination IP
+- **Four weekly trend charts** (powered by Chart.js):
+  - Attack count per week
+  - Max peak bandwidth per week (Gbps)
+  - Max peak PPS per week (K pps)
+  - Top destination IP hit count per week
+- **Weekly detail table** — per-week: attack count, max peak BW, max peak PPS, top DST IP, longest attack
+
+### Deduplication
+
+When multiple `kentik_attack_cycles_*.csv` files exist, attacks with the same `Kentik_ID` are deduplicated automatically — only the first occurrence is kept.
+
+### Usage
+
+```bash
+# Interactive menu → select [4]
+python radware_reports.py
+
+# Skip menu
+python radware_reports.py --report weekly
+
+# Restrict to a date range
+python radware_reports.py --report weekly --start 2026-03-01 --end 2026-03-30
+
+# Custom CSV source directory and output file
+python radware_reports.py --report weekly --csv-dir ./Reports --out ./weekly.html
+```
 
 ---
 
 ## `alert_parser.ini` — Global Config
 
-Used by `parse_alerts.py`. Contains three sections.
+Used by `radware_reports.py`. Contains three sections.
 
 ```ini
 # ── Time-range filter (applied to both parsers) ──────────────────
@@ -335,9 +384,9 @@ out_file = Reports/defensepro_attack_sessions_{datetime}.csv
 
 ## Script Comparison
 
-| Script | Parser | Time filter | Config file | Recommended |
+| Script | Reports | Time filter | Config file | Recommended |
 |---|---|---|---|---|
-| `parse_alerts.py` | Both | Interactive + config | `alert_parser.ini` | ✅ Primary |
+| `radware_reports.py` | DP + Kentik + Weekly HTML | Interactive + config + CLI `--start`/`--end` | `alert_parser.ini` | ✅ Primary |
 | `parse_defensepro_attacks_v2.py` | DefensePro | Interactive + config | `kentik_report.ini` | Standalone |
 | `parse_kentik_attacks_v2.py` | Kentik | Interactive + config | `kentik_report.ini` | Standalone |
 | `parse_defensepro_attacks.py` | DefensePro | None | — | Basic / scripting |
