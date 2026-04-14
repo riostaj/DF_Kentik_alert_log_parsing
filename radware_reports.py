@@ -23,9 +23,11 @@ import argparse
 import calendar
 import configparser
 import csv
+import io
 import json
 import re
 import sys
+import zipfile
 from collections import defaultdict
 from datetime import datetime, timedelta
 from itertools import groupby
@@ -92,6 +94,69 @@ def _prompt(label: str, required: bool = True) -> str:
 
 def _separator(char: str = "─", width: int = 52) -> str:
     return char * width
+
+
+def _collect_log_sources(path: Path) -> tuple:
+    """Return ``(sources, zip_handles)`` for the given *path*.
+
+    *path* may be:
+
+    - A **zip file** — members matching ``logs/alert*`` are extracted.
+    - A **directory** — all ``*.zip`` files are searched for ``logs/alert*``
+      members.  Falls back to ``alert*.log`` plain files if no zips found.
+
+    Nested zip members (e.g. ``logs/alert.1.log.zip``) are unpacked
+    automatically and their inner log file is added as a source.
+
+    Each entry in *sources* is a ``(name, opener)`` pair where ``opener()``
+    returns an open text-mode file handle ready for line iteration.
+    *zip_handles* is a list of open :class:`zipfile.ZipFile` objects; the
+    caller must close all of them after parsing.
+    """
+    zip_handles: list = []
+    sources: list = []
+
+    def _process_outer_zip(zf: zipfile.ZipFile) -> None:
+        members = sorted(
+            (m for m in zf.infolist() if re.match(r"logs[/\\]alert", m.filename)),
+            key=lambda m: m.filename,
+        )
+        for m in members:
+            if m.filename.endswith(".zip"):
+                # Nested zip — read bytes eagerly then open as inner ZipFile
+                inner_bytes = zf.read(m.filename)
+                inner_zf = zipfile.ZipFile(io.BytesIO(inner_bytes))
+                zip_handles.append(inner_zf)
+                for im in inner_zf.infolist():
+                    sources.append((
+                        im.filename,
+                        lambda inner_zf=inner_zf, im=im: io.TextIOWrapper(
+                            inner_zf.open(im), encoding="utf-8", errors="replace"),
+                    ))
+            else:
+                entry_name = Path(m.filename).name
+                sources.append((
+                    entry_name,
+                    lambda zf=zf, m=m: io.TextIOWrapper(
+                        zf.open(m), encoding="utf-8", errors="replace"),
+                ))
+
+    if path.is_file() and zipfile.is_zipfile(path):
+        outer = zipfile.ZipFile(path, "r")
+        zip_handles.append(outer)
+        _process_outer_zip(outer)
+    elif path.is_dir():
+        zip_paths = sorted(path.glob("*.zip"))
+        if zip_paths:
+            for zp in zip_paths:
+                outer = zipfile.ZipFile(zp, "r")
+                zip_handles.append(outer)
+                _process_outer_zip(outer)
+        else:
+            for p in sorted(path.glob("alert*.log")):
+                sources.append((p.name, lambda p=p: open(p, encoding="utf-8", errors="replace")))
+
+    return sources, zip_handles
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -270,10 +335,10 @@ def range_from_config(cfg: configparser.ConfigParser) -> TimeRange:
 #  DefensePro parser
 # ══════════════════════════════════════════════════════════════════
 
-def dp_parse_logs(log_files: list) -> tuple:
+def dp_parse_logs(log_sources: list) -> tuple:
     start_events, end_events = [], []
-    for log_file in log_files:
-        with open(log_file, encoding="utf-8", errors="replace") as fh:
+    for name, opener in log_sources:
+        with opener() as fh:
             for line in fh:
                 if "DEFENSE_PRO" not in line:
                     continue
@@ -297,7 +362,7 @@ def dp_parse_logs(log_files: list) -> tuple:
                 bw = int(m_bw.group(1)) if m_bw else 0
 
                 event = dict(ts=ts, sensor=sensor, po=po, net=net,
-                             proto=proto, bw=bw, file=log_file.name)
+                             proto=proto, bw=bw, file=name)
                 if "DFC00701" in line:
                     start_events.append(event)
                 elif "DFC00703" in line:
@@ -446,15 +511,19 @@ def run_defensepro(log_dir: Path, out_file: Path,
     print()
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    log_files = sorted(log_dir.glob("alert*.log"))
-    if not log_files:
-        print(f"  ERROR: No alert*.log files found in {log_dir}", file=sys.stderr)
+    log_sources, zip_handles = _collect_log_sources(log_dir)
+    if not log_sources:
+        print(f"  ERROR: No logs/alert* files found in {log_dir}", file=sys.stderr)
         return
 
-    print(f"  Found {len(log_files)} log file(s): {', '.join(f.name for f in log_files)}")
+    print(f"  Found {len(log_sources)} log file(s): {', '.join(n for n, _ in log_sources)}")
     print("  Parsing DEFENSE_PRO events...")
 
-    start_events, end_events = dp_parse_logs(log_files)
+    try:
+        start_events, end_events = dp_parse_logs(log_sources)
+    finally:
+        for _zh in zip_handles:
+            _zh.close()
     print(f"    Start events (DFC00701) : {len(start_events)}")
     print(f"    End events   (DFC00703) : {len(end_events)}")
 
@@ -490,10 +559,10 @@ def run_defensepro(log_dir: Path, out_file: Path,
 #  Kentik log parser
 # ══════════════════════════════════════════════════════════════════
 
-def kentik_parse_logs(log_files: list) -> dict:
+def kentik_parse_logs(log_sources: list) -> dict:
     attacks: dict = {}
-    for log_file in log_files:
-        with open(log_file, encoding="utf-8", errors="replace") as fh:
+    for name, opener in log_sources:
+        with opener() as fh:
             for line in fh:
                 if "kentik" not in line.lower():
                     continue
@@ -510,7 +579,7 @@ def kentik_parse_logs(log_files: list) -> dict:
                         "net": "", "proto": "",
                         "bw_bps": 0, "pps": 0,
                         "up": [], "down": [],
-                        "source_file": log_file.name,
+                        "source_file": name,
                     }
                 a = attacks[kid]
 
@@ -634,15 +703,19 @@ def run_kentik(log_dir: Path, out_file: Path, time_range: TimeRange) -> None:
     print()
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    log_files = sorted(log_dir.glob("alert*.log"))
-    if not log_files:
-        print(f"  ERROR: No alert*.log files found in {log_dir}", file=sys.stderr)
+    log_sources, zip_handles = _collect_log_sources(log_dir)
+    if not log_sources:
+        print(f"  ERROR: No logs/alert* files found in {log_dir}", file=sys.stderr)
         return
 
-    print(f"  Found {len(log_files)} log file(s): {', '.join(f.name for f in log_files)}")
+    print(f"  Found {len(log_sources)} log file(s): {', '.join(n for n, _ in log_sources)}")
     print("  Parsing Kentik events...")
 
-    attacks = kentik_parse_logs(log_files)
+    try:
+        attacks = kentik_parse_logs(log_sources)
+    finally:
+        for _zh in zip_handles:
+            _zh.close()
     print(f"  Unique Kentik attack IDs  : {len(attacks)}")
 
     rows = kentik_build_rows(attacks, time_range)
@@ -804,6 +877,30 @@ def weekly_generate_html(weeks: dict, start_dt, end_dt, csv_files: list) -> str:
 
     week_stats = {k: weekly_compute_stats(w["rows"]) for k, w in weeks.items()}
 
+    # Find the single attack with peak bandwidth and peak PPS for click-through detail
+    peak_bw_row  = max(all_rows, key=lambda r: int(r.get("Peak_Bandwidth_bps") or 0), default={})
+    peak_pps_row = max(all_rows, key=lambda r: int(r.get("Peak_PPS_raw")       or 0), default={})
+
+    def _attack_detail_json(r: dict) -> str:
+        dur = r.get("Duration_min", "")
+        dur_human = format_duration(int(dur)) if str(dur).lstrip("-").isdigit() and int(dur) > 0 else "N/A"
+        fields = [
+            ("Kentik ID",       r.get("Kentik_ID",       "—")),
+            ("Status",          r.get("Status",          "—")),
+            ("Target Network",  r.get("Target_Network",  "—")),
+            ("Protocol",        r.get("Protocol",        "—")),
+            ("Peak Bandwidth",  r.get("Peak_Bandwidth",  "—")),
+            ("Peak PPS",        r.get("Peak_PPS",        "") or "N/A"),
+            ("Attack Start",    r.get("Attack_Start",    "—")),
+            ("Attack End",      r.get("Attack_End",      "") or "Open"),
+            ("Duration",        dur_human),
+            ("Protected Object Name", r.get("Mitigation_UP", "") or "—"),
+        ]
+        return json.dumps(dict(fields))
+
+    peak_bw_detail_json  = _attack_detail_json(peak_bw_row)
+    peak_pps_detail_json = _attack_detail_json(peak_pps_row)
+
     chart_labels     = json.dumps([w["label"] for w in weeks.values()])
     chart_counts     = json.dumps([week_stats[k]["count"] for k in weeks])
     chart_bw_gbps    = json.dumps([_bw_for_chart(week_stats[k]["max_bw_bps"]) for k in weeks])
@@ -895,6 +992,36 @@ def weekly_generate_html(weeks: dict, start_dt, end_dt, csv_files: list) -> str:
             margin-left: 6px; font-family: 'Segoe UI', sans-serif;
         }}
         .sub {{ font-size: 11px; color: #888; }}
+        .clickable {{
+            cursor: pointer; border: 1px solid #b0c8ef !important;
+            transition: box-shadow .2s, transform .15s;
+        }}
+        .clickable:hover {{ box-shadow: 0 6px 20px rgba(0,63,127,.20) !important; transform: translateY(-2px); }}
+        /* Modal */
+        .modal-backdrop {{
+            display: none; position: fixed; inset: 0;
+            background: rgba(0,0,0,.45); z-index: 1000;
+            align-items: center; justify-content: center;
+        }}
+        .modal-backdrop.open {{ display: flex; }}
+        .modal {{
+            background: #fff; border-radius: 10px; width: 480px; max-width: 95vw;
+            box-shadow: 0 16px 48px rgba(0,0,0,.28); overflow: hidden;
+        }}
+        .modal-header {{
+            background: linear-gradient(135deg, #003f7f, #0073e6);
+            color: #fff; padding: 16px 20px; display: flex; align-items: center; justify-content: space-between;
+        }}
+        .modal-header h3 {{ font-size: 15px; font-weight: 700; }}
+        .modal-close {{
+            background: none; border: none; color: #fff; font-size: 22px;
+            cursor: pointer; line-height: 1; padding: 0 4px;
+        }}
+        .modal-body {{ padding: 20px 24px; }}
+        .detail-table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+        .detail-table td {{ padding: 7px 10px; border-bottom: 1px solid #eee; }}
+        .detail-table td:first-child {{ color: #555; font-weight: 600; width: 42%; white-space: nowrap; }}
+        .detail-table td:last-child  {{ font-family: Consolas, monospace; color: #003f7f; }}
         .footer {{
             background: #f0f2f5; border-top: 1px solid #dde3ef;
             padding: 16px 40px; font-size: 11px; color: #888;
@@ -909,7 +1036,6 @@ def weekly_generate_html(weeks: dict, start_dt, end_dt, csv_files: list) -> str:
         <div class="meta">
             <span>&#128197; Period: <strong>{range_label}</strong></span>
             <span>&#128344; Generated: {now_str}</span>
-            <span>&#128221; Source files: {len(csv_files)}</span>
         </div>
     </div>
 
@@ -925,10 +1051,15 @@ def weekly_generate_html(weeks: dict, start_dt, end_dt, csv_files: list) -> str:
                     <div class="stat-value">{total_weeks}</div>
                     <div class="stat-label">Weeks Covered</div>
                 </div>
-                <div class="stat-card">
+                <div class="stat-card clickable" onclick="showAttackDetail('bw')" title="Click for attack details">
                     <div class="stat-value{'  large-text' if len(human_bw(global_max_bw)) > 10 else ''}">{human_bw(global_max_bw)}</div>
                     <div class="stat-label">Peak Bandwidth (single attack)</div>
-                    <div class="stat-sub">{human_pps(global_max_pps)} peak PPS</div>
+                    <div class="stat-sub">&#128269; click for details</div>
+                </div>
+                <div class="stat-card clickable" onclick="showAttackDetail('pps')" title="Click for attack details">
+                    <div class="stat-value{'  large-text' if len(human_pps(global_max_pps)) > 10 else ''}">{human_pps(global_max_pps)}</div>
+                    <div class="stat-label">Peak PPS (single attack)</div>
+                    <div class="stat-sub">&#128269; click for details</div>
                 </div>
                 <div class="stat-card">
                     <div class="stat-value xlarge-text">{global_top_dst}</div>
@@ -987,6 +1118,19 @@ def weekly_generate_html(weeks: dict, start_dt, end_dt, csv_files: list) -> str:
     </div>
 </div>
 
+<!-- Attack detail modal -->
+<div class="modal-backdrop" id="modalBackdrop" onclick="hideModal(event)">
+    <div class="modal">
+        <div class="modal-header">
+            <h3 id="modalTitle">Attack Detail</h3>
+            <button class="modal-close" onclick="closeModal()">&#x2715;</button>
+        </div>
+        <div class="modal-body">
+            <table class="detail-table" id="modalTable"></table>
+        </div>
+    </div>
+</div>
+
 <script>
 const LABELS    = {chart_labels};
 const COUNTS    = {chart_counts};
@@ -994,6 +1138,26 @@ const BW_GBPS   = {chart_bw_gbps};
 const PPS_K     = {chart_pps_k};
 const DST_CNT   = {chart_dst_counts};
 const DST_IPS   = {chart_dst_ips};
+const PEAK_BW_DETAIL  = {peak_bw_detail_json};
+const PEAK_PPS_DETAIL = {peak_pps_detail_json};
+
+function showAttackDetail(type) {{
+    const detail = type === 'bw' ? PEAK_BW_DETAIL : PEAK_PPS_DETAIL;
+    const title  = type === 'bw' ? '\u26a1 Peak Bandwidth Attack Detail' : '\\u{{1F4E2}} Peak PPS Attack Detail';
+    document.getElementById('modalTitle').textContent = title;
+    const tbl = document.getElementById('modalTable');
+    tbl.innerHTML = Object.entries(detail)
+        .map(([k, v]) => `<tr><td>${{k}}</td><td>${{v || '\u2014'}}</td></tr>`)
+        .join('');
+    document.getElementById('modalBackdrop').classList.add('open');
+}}
+function closeModal() {{
+    document.getElementById('modalBackdrop').classList.remove('open');
+}}
+function hideModal(e) {{
+    if (e.target === document.getElementById('modalBackdrop')) closeModal();
+}}
+document.addEventListener('keydown', e => {{ if (e.key === 'Escape') closeModal(); }});
 
 const BLUE_PALETTE = [
     'rgba(0,  63,127,0.78)','rgba(0,115,230,0.78)',

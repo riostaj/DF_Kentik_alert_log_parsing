@@ -19,8 +19,10 @@ Usage:
 import argparse
 import configparser
 import csv
+import io
 import re
 import sys
+import zipfile
 from collections import defaultdict
 from datetime import datetime, timedelta
 from itertools import groupby
@@ -73,6 +75,69 @@ def _prompt(label: str, required: bool = True) -> str:
 
 def _separator(char: str = "─", width: int = 52) -> str:
     return char * width
+
+
+def _collect_log_sources(path: Path) -> tuple:
+    """Return ``(sources, zip_handles)`` for the given *path*.
+
+    *path* may be:
+
+    - A **zip file** — members matching ``logs/alert*`` are extracted.
+    - A **directory** — all ``*.zip`` files are searched for ``logs/alert*``
+      members.  Falls back to ``alert*.log`` plain files if no zips found.
+
+    Nested zip members (e.g. ``logs/alert.1.log.zip``) are unpacked
+    automatically and their inner log file is added as a source.
+
+    Each entry in *sources* is a ``(name, opener)`` pair where ``opener()``
+    returns an open text-mode file handle ready for line iteration.
+    *zip_handles* is a list of open :class:`zipfile.ZipFile` objects; the
+    caller must close all of them after parsing.
+    """
+    zip_handles: list = []
+    sources: list = []
+
+    def _process_outer_zip(zf: zipfile.ZipFile) -> None:
+        members = sorted(
+            (m for m in zf.infolist() if re.match(r"logs[/\\]alert", m.filename)),
+            key=lambda m: m.filename,
+        )
+        for m in members:
+            if m.filename.endswith(".zip"):
+                # Nested zip — read bytes eagerly then open as inner ZipFile
+                inner_bytes = zf.read(m.filename)
+                inner_zf = zipfile.ZipFile(io.BytesIO(inner_bytes))
+                zip_handles.append(inner_zf)
+                for im in inner_zf.infolist():
+                    sources.append((
+                        im.filename,
+                        lambda inner_zf=inner_zf, im=im: io.TextIOWrapper(
+                            inner_zf.open(im), encoding="utf-8", errors="replace"),
+                    ))
+            else:
+                entry_name = Path(m.filename).name
+                sources.append((
+                    entry_name,
+                    lambda zf=zf, m=m: io.TextIOWrapper(
+                        zf.open(m), encoding="utf-8", errors="replace"),
+                ))
+
+    if path.is_file() and zipfile.is_zipfile(path):
+        outer = zipfile.ZipFile(path, "r")
+        zip_handles.append(outer)
+        _process_outer_zip(outer)
+    elif path.is_dir():
+        zip_paths = sorted(path.glob("*.zip"))
+        if zip_paths:
+            for zp in zip_paths:
+                outer = zipfile.ZipFile(zp, "r")
+                zip_handles.append(outer)
+                _process_outer_zip(outer)
+        else:
+            for p in sorted(path.glob("alert*.log")):
+                sources.append((p.name, lambda p=p: open(p, encoding="utf-8", errors="replace")))
+
+    return sources, zip_handles
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -248,10 +313,10 @@ def _cfg_int(cfg: configparser.ConfigParser, section: str, key: str, default: in
 #  DefensePro parser
 # ══════════════════════════════════════════════════════════════════
 
-def dp_parse_logs(log_files: list) -> tuple[list, list]:
+def dp_parse_logs(log_sources: list) -> tuple[list, list]:
     start_events, end_events = [], []
-    for log_file in log_files:
-        with open(log_file, encoding="utf-8", errors="replace") as fh:
+    for name, opener in log_sources:
+        with opener() as fh:
             for line in fh:
                 if "DEFENSE_PRO" not in line:
                     continue
@@ -275,7 +340,7 @@ def dp_parse_logs(log_files: list) -> tuple[list, list]:
                 bw = int(m_bw.group(1)) if m_bw else 0
 
                 event = dict(ts=ts, sensor=sensor, po=po, net=net,
-                             proto=proto, bw=bw, file=log_file.name)
+                             proto=proto, bw=bw, file=name)
                 if "DFC00701" in line:
                     start_events.append(event)
                 elif "DFC00703" in line:
@@ -428,15 +493,19 @@ def run_defensepro(
     print()
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    log_files = sorted(log_dir.glob("alert*.log"))
-    if not log_files:
-        print(f"  ERROR: No alert*.log files found in {log_dir}", file=sys.stderr)
+    log_sources, zip_handles = _collect_log_sources(log_dir)
+    if not log_sources:
+        print(f"  ERROR: No logs/alert* files found in {log_dir}", file=sys.stderr)
         return
 
-    print(f"  Found {len(log_files)} log file(s): {', '.join(f.name for f in log_files)}")
+    print(f"  Found {len(log_sources)} log file(s): {', '.join(n for n, _ in log_sources)}")
     print("  Parsing DEFENSE_PRO events...")
 
-    start_events, end_events = dp_parse_logs(log_files)
+    try:
+        start_events, end_events = dp_parse_logs(log_sources)
+    finally:
+        for _zh in zip_handles:
+            _zh.close()
     print(f"    Start events (DFC00701) : {len(start_events)}")
     print(f"    End events   (DFC00703) : {len(end_events)}")
 
@@ -473,10 +542,10 @@ def run_defensepro(
 #  Kentik parser
 # ══════════════════════════════════════════════════════════════════
 
-def kentik_parse_logs(log_files: list) -> dict:
+def kentik_parse_logs(log_sources: list) -> dict:
     attacks: dict = {}
-    for log_file in log_files:
-        with open(log_file, encoding="utf-8", errors="replace") as fh:
+    for name, opener in log_sources:
+        with opener() as fh:
             for line in fh:
                 if "kentik" not in line.lower():
                     continue
@@ -495,7 +564,7 @@ def kentik_parse_logs(log_files: list) -> dict:
                         "net": "", "proto": "",
                         "bw_bps": 0, "pps": 0,
                         "up": [], "down": [],
-                        "source_file": log_file.name,
+                        "source_file": name,
                     }
                 a = attacks[kid]
 
@@ -620,15 +689,19 @@ def run_kentik(
     print()
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    log_files = sorted(log_dir.glob("alert*.log"))
-    if not log_files:
-        print(f"  ERROR: No alert*.log files found in {log_dir}", file=sys.stderr)
+    log_sources, zip_handles = _collect_log_sources(log_dir)
+    if not log_sources:
+        print(f"  ERROR: No logs/alert* files found in {log_dir}", file=sys.stderr)
         return
 
-    print(f"  Found {len(log_files)} log file(s): {', '.join(f.name for f in log_files)}")
+    print(f"  Found {len(log_sources)} log file(s): {', '.join(n for n, _ in log_sources)}")
     print("  Parsing Kentik events...")
 
-    attacks = kentik_parse_logs(log_files)
+    try:
+        attacks = kentik_parse_logs(log_sources)
+    finally:
+        for _zh in zip_handles:
+            _zh.close()
     print(f"  Unique Kentik attack IDs  : {len(attacks)}")
 
     rows = kentik_build_rows(attacks, time_range)
