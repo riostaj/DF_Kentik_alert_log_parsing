@@ -337,9 +337,14 @@ def range_from_config(cfg: configparser.ConfigParser) -> TimeRange:
 
 def dp_parse_logs(log_sources: list) -> tuple:
     start_events, end_events = [], []
+    policy_map: dict = {}  # {protected_object_name: policy_name}
     for name, opener in log_sources:
         with opener() as fh:
             for line in fh:
+                m712 = re.search(
+                    r"DFC00712.*security policy (\S+) for protected object (\S+)", line)
+                if m712:
+                    policy_map[m712.group(2)] = m712.group(1)
                 if "DEFENSE_PRO" not in line:
                     continue
                 m = re.match(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
@@ -367,10 +372,12 @@ def dp_parse_logs(log_sources: list) -> tuple:
                     start_events.append(event)
                 elif "DFC00703" in line:
                     end_events.append(event)
-    return start_events, end_events
+    return start_events, end_events, policy_map
 
 
-def dp_build_sessions(start_events: list, gap: timedelta) -> list:
+def dp_build_sessions(start_events: list, gap: timedelta,
+                       policy_map: "dict | None" = None) -> list:
+    policy_map = policy_map or {}
     start_events.sort(key=lambda e: (e["sensor"], e["po"], e["net"], e["ts"]))
     sessions = []
 
@@ -402,6 +409,8 @@ def dp_build_sessions(start_events: list, gap: timedelta) -> list:
                 "EventCount":      event_cnt,
                 "PeakBW_human":    human_bw(max_bw),
                 "PeakBW_bps":      max_bw,
+                "ProtectedName":   po if po in policy_map else "",
+                "PolicyName":      policy_map.get(po, ""),
                 "SourceLogFile":   src_file,
             })
 
@@ -520,15 +529,17 @@ def run_defensepro(log_dir: Path, out_file: Path,
     print("  Parsing DEFENSE_PRO events...")
 
     try:
-        start_events, end_events = dp_parse_logs(log_sources)
+        start_events, end_events, policy_map = dp_parse_logs(log_sources)
     finally:
         for _zh in zip_handles:
             _zh.close()
     print(f"    Start events (DFC00701) : {len(start_events)}")
     print(f"    End events   (DFC00703) : {len(end_events)}")
+    if policy_map:
+        print(f"    Policy map (DFC00712)  : {len(policy_map)} entr{'y' if len(policy_map) == 1 else 'ies'}")
 
     gap         = timedelta(minutes=gap_minutes)
-    all_sessions = dp_build_sessions(start_events, gap)
+    all_sessions = dp_build_sessions(start_events, gap, policy_map)
     print(f"  Total sessions built      : {len(all_sessions)}")
 
     if time_range.active:
@@ -544,7 +555,7 @@ def run_defensepro(log_dir: Path, out_file: Path,
     fieldnames = [
         "Sensor", "ProtectedObject", "TargetNetwork", "Protocol",
         "SessionStart", "SessionEnd", "DurationMin", "EventCount",
-        "PeakBW_human", "PeakBW_bps", "SourceLogFile",
+        "PeakBW_human", "PeakBW_bps", "ProtectedName", "PolicyName", "SourceLogFile",
     ]
     with open(out_file, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -559,11 +570,16 @@ def run_defensepro(log_dir: Path, out_file: Path,
 #  Kentik log parser
 # ══════════════════════════════════════════════════════════════════
 
-def kentik_parse_logs(log_sources: list) -> dict:
-    attacks: dict = {}
+def kentik_parse_logs(log_sources: list) -> tuple:
+    attacks: dict  = {}
+    policy_map: dict = {}  # {protected_object_name: policy_name}
     for name, opener in log_sources:
         with opener() as fh:
             for line in fh:
+                m712 = re.search(
+                    r"DFC00712.*security policy (\S+) for protected object (\S+)", line)
+                if m712:
+                    policy_map[m712.group(2)] = m712.group(1)
                 if "kentik" not in line.lower():
                     continue
                 m_ts = re.match(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
@@ -620,10 +636,12 @@ def kentik_parse_logs(log_sources: list) -> dict:
                     po = m.group(1)
                     if po not in a["down"]: a["down"].append(po)
 
-    return attacks
+    return attacks, policy_map
 
 
-def kentik_build_rows(attacks: dict, time_range: TimeRange) -> list:
+def kentik_build_rows(attacks: dict, time_range: TimeRange,
+                       policy_map: "dict | None" = None) -> list:
+    policy_map = policy_map or {}
     rows = []
     for kid in sorted(attacks):
         a = attacks[kid]
@@ -640,6 +658,10 @@ def kentik_build_rows(attacks: dict, time_range: TimeRange) -> list:
             except ValueError:
                 pass
 
+        up_pos          = a["up"]
+        protected_names = [po for po in up_pos if po in policy_map]
+        policy_names    = [policy_map[po] for po in up_pos if po in policy_map]
+
         rows.append({
             "Kentik_ID":          kid,
             "Status":             status,
@@ -654,6 +676,8 @@ def kentik_build_rows(attacks: dict, time_range: TimeRange) -> list:
             "Duration_min":       dur_min,
             "Mitigation_UP":      " | ".join(a["up"]),
             "Mitigation_DOWN":    " | ".join(a["down"]),
+            "ProtectedName":      " | ".join(protected_names),
+            "PolicyName":         " | ".join(policy_names),
             "Source_Log_File":    a["source_file"],
         })
     return rows
@@ -712,13 +736,15 @@ def run_kentik(log_dir: Path, out_file: Path, time_range: TimeRange) -> None:
     print("  Parsing Kentik events...")
 
     try:
-        attacks = kentik_parse_logs(log_sources)
+        attacks, policy_map = kentik_parse_logs(log_sources)
     finally:
         for _zh in zip_handles:
             _zh.close()
     print(f"  Unique Kentik attack IDs  : {len(attacks)}")
+    if policy_map:
+        print(f"  Policy map (DFC00712)     : {len(policy_map)} entr{'y' if len(policy_map) == 1 else 'ies'}")
 
-    rows = kentik_build_rows(attacks, time_range)
+    rows = kentik_build_rows(attacks, time_range, policy_map)
     if time_range.active:
         print(f"  Attacks within filter     : {len(rows)}")
 
@@ -726,7 +752,8 @@ def run_kentik(log_dir: Path, out_file: Path, time_range: TimeRange) -> None:
         "Kentik_ID", "Status", "Target_Network", "Protocol",
         "Peak_Bandwidth", "Peak_Bandwidth_bps", "Peak_PPS", "Peak_PPS_raw",
         "Attack_Start", "Attack_End", "Duration_min",
-        "Mitigation_UP", "Mitigation_DOWN", "Source_Log_File",
+        "Mitigation_UP", "Mitigation_DOWN", "ProtectedName", "PolicyName",
+        "Source_Log_File",
     ]
     with open(out_file, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
